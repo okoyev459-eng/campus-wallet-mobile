@@ -1,6 +1,6 @@
-# Campus Wallet — Backend API Documentation (v1, initial)
+# Campus Wallet — Backend API Documentation (v1)
 
-Status: **initial**, covers what is implemented (Phase 1: auth) and the agreed decisions.
+Status: **implemented against the mock payments provider**. No real money moves.
 Owner: Ayo (backend).
 Last updated: 1 January 2027.
 
@@ -15,20 +15,21 @@ This document records what the backend implements and the decisions taken on tha
 | Item | Value |
 | --- | --- |
 | Base URL (local) | `http://127.0.0.1:4000` |
-| API prefix | `/api/v1` (for example `http://127.0.0.1:4000/api/v1/auth/login`) |
+| API prefix | `/api/v1` (for example `http://127.0.0.1:4000/api/v1/wallet`) |
 | Mobile base URL setting | `EXPO_PUBLIC_API_BASE_URL=http://<host>:4000/api/v1` |
 | Format | JSON, UTF-8 |
-| Money | Integer kobo, never floats (used by later modules) |
+| Money | Integer kobo, never floats (`amountKobo`, `feeKobo`, `priceKobo`) |
 | Dates | ISO 8601 UTC strings, for example `2027-01-01T10:15:43.577Z` |
 | Auth header | `Authorization: Bearer <accessToken>` |
 | Health check | `GET /health` (no `/api/v1` prefix, no auth) |
+| Idempotency | `Idempotency-Key` header on money POSTs. `POST /transfers` also requires body `idempotencyKey` (mobile v1) |
 
 ### Error shape
 
 Every non-2xx response has this shape:
 
 ```json
-{ "message": "Incorrect PIN. Try again.", "code": "INVALID_PIN" }
+{ "message": "Incorrect transaction PIN. Try again.", "code": "INVALID_PIN" }
 ```
 
 Validation errors add field details:
@@ -44,199 +45,298 @@ Validation errors add field details:
 ```
 
 `message` is plain English because the mobile app shows it to the student. Use `code` for
-app logic.
+app logic. `details.errors` has `{ field, message }` rows.
 
 ### Error codes
 
 | Code | HTTP | Meaning |
 | --- | --- | --- |
 | `VALIDATION_ERROR` | 400 / 413 / 422 | Body is invalid, too large, or a field is invalid |
-| `NOT_FOUND` | 404 | Endpoint does not exist |
+| `NOT_FOUND` | 404 | Endpoint, transaction, collection, QR voucher or device does not exist |
 | `UNAUTHENTICATED` | 401 | Missing, invalid, expired or revoked session token |
 | `FORBIDDEN` | 403 | Action not allowed |
 | `ACCOUNT_EXISTS` | 409 | Email or phone already has an account |
 | `INVALID_CREDENTIALS` | 401 | Wrong email/phone or password (one message for both) |
 | `INVALID_OTP` | 422 | Wrong OTP code |
 | `INVALID_PIN` | 401 | Wrong transaction PIN or app-lock PIN |
+| `INVALID_PASSWORD` | 401 | Wrong current password on change-password |
+| `PIN_REQUIRED` | 422 | Transaction PIN missing |
 | `OTP_EXPIRED` | 410 | Code expired. Resend a new code |
 | `TOO_MANY_ATTEMPTS` | 429 | Too many wrong OTP codes. Resend a new code |
 | `TOO_MANY_REQUESTS` | 429 | Rate limit or resend limit reached |
 | `REGISTRATION_NOT_FOUND` | 404 | Unknown or already used `registrationId` |
-| `BIOMETRIC_DISABLED` | 403 | Test biometric method is off (always off in production) |
+| `BIOMETRIC_DISABLED` | 403 | Test biometric method is off (always off in production) or switched off in settings |
+| `IDEMPOTENCY_CONFLICT` | 409 | Same idempotency key used with different request details |
+| `INSUFFICIENT_FUNDS` | 422 | Main Wallet cannot cover the amount |
+| `INSUFFICIENT_VAULT` | 422 | Offline Vault (`vaultKobo` minus reserved) cannot cover the QR amount, or sender vault no longer covers the voucher |
+| `ALREADY_PAID` | 409 | Collection already paid by this student |
+| `METER_NOT_FOUND` | 422 | Meter number not found for the provider |
+| `CUSTOMER_NOT_FOUND` | 422 | TV smart card or internet customer ID not found |
+| `QR_NOT_FOUND` | 422 | QR code unknown or already used |
+| `QR_EXPIRED` | 422 | QR code expired |
+| `OWN_QR_CODE` | 422 | Student scanned their own QR code |
+| `QR_NOT_ACTIVE` | 409 | QR voucher cancelled or no longer active |
+| `CURRENT_DEVICE` | 422 | Cannot remove the device used now |
+| `LIVENESS_REQUIRED` | 422 | KYC liveness check not done |
 | `INTERNAL_ERROR` | 500 | Server error. Details are not exposed |
-
-Codes used by later modules (from the mobile contract) are added when those modules are
-built: `INSUFFICIENT_FUNDS`, `INSUFFICIENT_VAULT`, `ALREADY_PAID`, `METER_NOT_FOUND`,
-`CUSTOMER_NOT_FOUND`, `QR_NOT_FOUND`, `QR_EXPIRED`, `OWN_QR_CODE`, `QR_NOT_ACTIVE`,
-`CURRENT_DEVICE`, `PIN_REQUIRED`, `OTP_LOCKED` is replaced by `TOO_MANY_ATTEMPTS`.
 
 ### Rate limits
 
 Auth routes (`/api/v1/auth/*`): 20 requests per 15 minutes per IP by default
 (`AUTH_RATE_LIMIT_MAX`, `AUTH_RATE_LIMIT_WINDOW_MINUTES`). Over the limit returns
-`429 TOO_MANY_REQUESTS`.
+`429 TOO_MANY_REQUESTS`. Other routes are protected by a valid session.
+
+### Test-mode behaviour (mock payments provider)
+
+While `PAYMENTS_PROVIDER=mock`, responses carry `simulated: true` where the type allows
+it. Test rules for QA:
+
+| Rule | Effect |
+| --- | --- |
+| Transfer remark contains `[pending]` | Transaction stays `pending`, no debit |
+| Transfer remark contains `[failed]` | Transaction is `failed`, no debit |
+| Account `058:0123456789` | Resolves to Amina Bello (`033:0011223344` Tunde Ade, `044:0099887766` Ngozi Eze). Other 10-digit numbers resolve to `Test Student` |
+| KYC NIN starts with `0000` | `failed`, tier 0 |
+| KYC NIN ends with `00` | `pending`, tier 1 |
+| KYC any other 11-digit NIN | `success` (verified), tier 2 |
+| Meter / smart card / customer ID ends with `0000` | Not found (`METER_NOT_FOUND` / `CUSTOMER_NOT_FOUND`) |
+
+Tags `[pending]` and `[failed]` are stripped from the stored remark.
 
 ---
 
-## 2. Implemented endpoints (Phase 1)
+## 2. Authentication (`/api/v1/auth`)
 
-### `GET /health`
+| Method + path | Auth | Request | Response |
+| --- | --- | --- | --- |
+| `POST /auth/register` | no | `RegisterRequest` | `201 RegisterResponse` |
+| `POST /auth/resend-otp` | no | `{ registrationId }` | `ResendOtpResponse` |
+| `POST /auth/verify-otp` | no | `{ registrationId, otp }` | `AuthSession` |
+| `POST /auth/login` | no | `{ identifier, password }` | `AuthSession` |
+| `POST /auth/unlock` | yes | `{ method: "pin", pin }` or `{ method: "biometric_test" }` | `{ unlocked: true }` |
+| `POST /auth/logout` | yes | — | `204` |
+| `GET /auth/me` | yes | — | `User` |
+| `GET /health` | no | — | `{ status: "ok", db: "ok" }` |
 
-No auth. Returns `200 { "status": "ok", "db": "ok" }`. Checks the database with `SELECT 1`.
+Rules:
 
-### `POST /api/v1/auth/register`
-
-No auth. Creates a pending registration and issues an OTP. No user row is created until
-the OTP is verified.
-
-Request:
-
-```json
-{
-  "fullName": "Chinedu Okafor",
-  "email": "chinedu.okafor@unilag.edu.ng",
-  "phone": "08034518920",
-  "password": "Test1234!",
-  "transactionPin": "1234"
-}
-```
-
-Validation: full name has at least two words, valid email, Nigerian mobile number,
-password 8+ characters, PIN exactly 4 digits. Extra fields are ignored.
-
-Response `201`:
-
-```json
-{
-  "registrationId": "dac0450b-8ef0-4cdc-9715-7fed5289d1ed",
-  "phone": "+2348031234567",
-  "channel": "test",
-  "testOtp": "656744"
-}
-```
-
-- `phone` is the canonical E.164 form.
-- `channel: "test"` and `testOtp` exist only when `OTP_CHANNEL=test` and not in production.
-  The OTP is valid for 10 minutes by default.
-- Errors: `422 VALIDATION_ERROR`, `409 ACCOUNT_EXISTS`, `429 TOO_MANY_REQUESTS`.
-
-### `POST /api/v1/auth/resend-otp`
-
-No auth. Request `{ "registrationId": "..." }`.
-
-Response `200`:
-
-```json
-{ "sent": true, "channel": "test", "testOtp": "123456" }
-```
-
-Issues a new code, resets the wrong-try counter and extends the expiry. Maximum 5 resends
-per registration (`429 TOO_MANY_REQUESTS` after that). Errors: `404 REGISTRATION_NOT_FOUND`.
-
-### `POST /api/v1/auth/verify-otp`
-
-No auth. Verifies the code and creates the account and session.
-
-Request `{ "registrationId": "...", "otp": "123456" }`.
-
-Response `200`:
-
-```json
-{
-  "accessToken": "xcUkWo3Dq2z7CjT7BMrXypB67GifS1W_3TiJkjJLaiw",
-  "expiresAt": "2027-01-02T10:15:43.593Z",
-  "user": {
-    "id": "e217a2b9-212d-43d2-94e9-44f10db72cdb",
-    "fullName": "Ayo Balogun",
-    "email": "ayo.test@unilag.edu.ng",
-    "phone": "+2348031234567",
-    "accountNumber": "0681820052",
-    "university": "",
-    "kycStatus": "unverified",
-    "kycTier": 0,
-    "createdAt": "2027-01-01T10:15:43.577Z"
-  }
-}
-```
-
-- A new user starts `unverified`, tier 0, with a random 10-digit account number.
-- The code is single-use. Verifying again returns `404 REGISTRATION_NOT_FOUND`.
-- Errors: `422 INVALID_OTP`, `410 OTP_EXPIRED`, `429 TOO_MANY_ATTEMPTS` (after 5 wrong
-  codes; request a new code), `404 REGISTRATION_NOT_FOUND`, `409 ACCOUNT_EXISTS`.
-
-### `POST /api/v1/auth/login`
-
-No auth. Request `{ "identifier": "email or phone", "password": "..." }`.
-
-Response `200`: same `AuthSession` shape as verify-otp.
-
-- `identifier` accepts the email (any case) or the phone in `0803...`, `+234803...`,
-  `234803...` format.
-- Errors: `401 INVALID_CREDENTIALS` with the same message for a wrong password and an
-  unknown account.
-
-### `POST /api/v1/auth/unlock`
-
-Auth required. App-lock check. The phone never verifies the PIN itself.
-
-Request `{ "method": "pin", "pin": "1234" }` → `200 { "unlocked": true }`.
-Wrong PIN → `401 INVALID_PIN`. Missing or bad format → `422 VALIDATION_ERROR`.
-
-Request `{ "method": "biometric_test" }` → `200 { "unlocked": true }` outside production
-only (development simulation). Production: `403 BIOMETRIC_DISABLED`.
-
-### `POST /api/v1/auth/logout`
-
-Auth required. Revokes the current session. Response `204` with no body. Using the same
-token again returns `401 UNAUTHENTICATED`.
-
-### `GET /api/v1/auth/me`
-
-Auth required. Returns the `User` object.
-
-Errors on every protected route: `401 UNAUTHENTICATED` ("Your session has ended. Log in
-again.") for a missing, malformed, revoked or expired token.
+- Registration validates full name (two words), email, Nigerian mobile number, password
+  (8+), PIN (4 digits). It returns `registrationId`, canonical phone `+234...`, `channel`
+  and `testOtp` (test channel only, never in production).
+- OTP: 6 digits, 10-minute expiry, 5 wrong tries per code, 5 resends. Resend issues a new
+  code and resets attempts. Errors: `INVALID_OTP`, `OTP_EXPIRED`, `TOO_MANY_ATTEMPTS`,
+  `REGISTRATION_NOT_FOUND`, `ACCOUNT_EXISTS`.
+- Verify creates the account and session. New users start `kycStatus: "unverified"`,
+  `kycTier: 0`, random 10-digit account number, empty university.
+- Login accepts email (any case) or phone (`0803...`, `+234803...`, `234803...`).
+  Wrong password and unknown account both return `401 INVALID_CREDENTIALS`.
+- Unlock is the app-lock check. `biometric_test` works outside production only.
+- Sessions last 24 hours (`SESSION_TTL_HOURS`). Logout revokes the current session.
 
 ---
 
-## 3. Planned endpoints (not implemented yet)
+## 3. Wallet, banks and transfers
 
-Endpoint paths follow the mobile contract. They are added module by module after team
-review. Nothing in this table is available yet.
+All routes need a session. `User`, `Wallet`, `Transaction` shapes follow the mobile
+contract (see `apps/mobile/docs/api/mobile-frontend-contract.md` and
+`packages/contracts/src/index.ts`).
 
-| Area | Endpoints | Depends on |
+| Method + path | Request | Response |
 | --- | --- | --- |
-| Wallet | `GET /wallet`, `GET /transactions`, `GET /transactions/:id`, `GET /banks`, `GET /accounts/resolve`, `POST /transfers`, `POST /wallet/vault-moves`, deposits | Theophilus schema + Paga sandbox |
-| Offline QR | `POST /qr/vouchers`, `GET /qr/vouchers/:id`, `POST /qr/vouchers/:id/cancel`, `POST /qr/resolve`, `POST /qr/receive` | Theophilus + Moses protocol design |
-| Payments | `POST /payments/airtime`, `/payments/data`, `/payments/electricity`, `/payments/tv`, `/payments/internet`; `POST /bills/*/validate`; catalogue endpoints `GET /billers/...` | Paga sandbox + Theophilus fees/limits |
-| Collections | `GET /collections`, `GET /collections/:id`, `POST /collections/:id/payments` | Theophilus collection rules |
-| KYC | `POST /kyc/submissions` | KYC provider choice, Moses review |
-| Profile and settings | `GET /notifications`, `POST /notifications/:id/read`, `POST /notifications/read-all`, `GET/PATCH /me/settings`, `GET /me/devices`, `DELETE /me/devices/:id`, `POST /me/change-pin`, `POST /me/change-password`, `POST /me/update` (profile, new) | Team review |
-| Auth extras | `POST /auth/refresh`, `POST /auth/forgot-password`, `POST /auth/forgot-pin`, push token registration | Moses + push provider |
+| `GET /banks` | — | `Bank[]` (`{ code, name }`) |
+| `GET /wallet` | — | `Wallet` |
+| `GET /transactions` | — | `Transaction[]` newest first |
+| `GET /transactions/:id` | — | `Transaction` |
+| `GET /accounts/resolve?bankCode=058&accountNumber=0123456789` | — | `AccountLookupResponse` |
+| `POST /transfers` | `TransferRequest` | `Transaction` |
+| `POST /wallet/vault-moves` | `{ amountKobo, pin }` | `Transaction` (`type: "vault_move"`) |
+| `POST /wallet/deposits/test` | `{ amountKobo }` | `{ wallet, transaction }` (development only) |
 
-### Decisions for planned endpoints
+`Wallet`: `{ accountNumber, accountName, bankName: "Campus Wallet", currency: "NGN",
+mainKobo, vaultKobo, updatedAt }`.
 
-1. **Idempotency:** every money `POST` accepts an `Idempotency-Key` header (UUID or random
-   string, max 80 characters). `POST /transfers` also accepts `idempotencyKey` in the body
-   for mobile v1. A repeat with the same user and key returns the original response and
-   does not move money again. A reused key with a different request body returns
-   `409 IDEMPOTENCY_CONFLICT`.
-2. **Bank list:** `GET /banks` returns `[{ code, name }]`. The app's local bank list is a
-   placeholder until this endpoint exists.
-3. **Deposits:** real deposit/virtual account endpoint is open (Ayo + Theophilus). The
-   mobile `POST /wallet/deposits/test` stays mock-only and will not exist in production.
-4. **Prepaid electricity token:** generated only by the provider and returned in
-   `Transaction.details`. The backend never makes one up.
-5. **Bill/data catalogues:** prices come from the backend so they can change without an
-   app release.
-6. **Token refresh:** not decided. For now sessions last 24 hours and the student logs in
-   again. Moses to review refresh-token design.
-7. **Profile update:** mobile personal info screen is read-only. An update endpoint with
-   OTP re-verification is proposed but not agreed.
+Notes:
+
+- `vaultKobo` is the full Offline Vault balance. Money reserved by active QR vouchers is
+  not available to withdraw again: available vault = `vaultKobo` minus pending `qr_send`
+  amounts. `GET /wallet` reports the full `vaultKobo`, like the app expects. The reservation
+  shows as a `pending` `qr_send` transaction.
+- `POST /transfers` needs `authMethod: "pin" | "biometric_test"`, a PIN for `pin` (or
+  biometric enabled in settings for `biometric_test`), and an idempotency key in the body
+  (`idempotencyKey`) or `Idempotency-Key` header. Minimum ₦100. Errors: `INVALID_PIN`,
+  `BIOMETRIC_DISABLED`, `INSUFFICIENT_FUNDS`, `VALIDATION_ERROR`, `IDEMPOTENCY_CONFLICT`.
+- `POST /wallet/vault-moves`: Main Wallet → Offline Vault only. Minimum ₦100. A wrong PIN
+  is `401 INVALID_PIN`; too little balance `422 INSUFFICIENT_FUNDS`.
+- `POST /wallet/deposits/test`: **only outside production**. Minimum ₦100. Creates a
+  completed `deposit` transaction and adds to the Main Wallet. Real deposits/virtual
+  accounts are still open (Ayo + Theophilus).
+- A repeat with the same idempotency key and the same request returns the original
+  response and moves no money again. The same key with different details returns
+  `409 IDEMPOTENCY_CONFLICT`.
 
 ---
 
-## 4. Quick test with curl
+## 4. Offline QR (`/api/v1/qr`)
+
+| Method + path | Request | Response |
+| --- | --- | --- |
+| `POST /qr/vouchers` | `{ amountKobo, note?, pin }` | `QrVoucher` |
+| `GET /qr/vouchers/:id` | — | `QrVoucher` (status can become `expired`) |
+| `POST /qr/vouchers/:id/cancel` | — | `QrVoucher` (`status: "cancelled"`) |
+| `POST /qr/resolve` | `{ code }` | `QrPreview` |
+| `POST /qr/receive` | `{ code }` | `Transaction` (`type: "qr_receive"`, `wallet: "vault"`) |
+
+`QrVoucher`: `{ id, code, payload, amountKobo, note?, status: "active" | "scanned" |
+"expired" | "cancelled", createdAt, expiresAt, wallet: "vault", simulated? }`.
+`QrPreview`: `{ code, amountKobo, note?, senderName, expiresAt, simulated? }`.
+
+Rules implemented on the server:
+
+- Creating a voucher needs the PIN and enough **available** Offline Vault balance
+  (`vaultKobo` minus reserved amounts). Minimum ₦100. The amount is reserved by a pending
+  `qr_send` transaction. Valid for 5 minutes.
+- Code format `QR-XXXX-XXXX` (no confusing characters). Case-insensitive on resolve.
+- The sender cannot resolve or receive their own code (`422 OWN_QR_CODE`).
+- `POST /qr/resolve` returns the preview (sender name, amount, note). It does not move
+  money.
+- `POST /qr/receive` moves the reserved money from the sender's Offline Vault to the
+  receiver's Offline Vault. The receiver's transaction is `qr_receive`, direction `in`,
+  status `completed`, status note "Added to Offline Vault". The voucher becomes `scanned`
+  and cannot be used again (`422 QR_NOT_FOUND`, "This QR code has already been used.").
+- Cancel or expiry marks the voucher and fails the pending `qr_send` transaction. No money
+  moved, and the reservation is released.
+- Errors: `QR_NOT_FOUND`, `QR_EXPIRED`, `QR_NOT_ACTIVE`, `OWN_QR_CODE`,
+  `INSUFFICIENT_VAULT`, `INVALID_PIN`.
+
+**Open:** the offline payload format, signing, device binding, offline verification and
+sync protocol must be designed by Theophilus and Moses. The current payload
+`campuswallet://test-qr/<code>?amount=<kobo>` is a test value. The server enforces the
+voucher rules above, not an offline cryptographic scheme.
+
+---
+
+## 5. Payments and bills
+
+| Method + path | Request | Response |
+| --- | --- | --- |
+| `GET /billers` | — | `{ networks, dataBundles, discos, tvProviders, internetProviders }` |
+| `POST /payments/airtime` | `{ network, phone, amountKobo, pin }` | `Transaction` |
+| `POST /payments/data` | `{ network, phone, bundleId, pin }` | `Transaction` |
+| `POST /bills/electricity/validate` | `{ discoId, meterNumber, meterType }` | `ValidateMeterResponse` |
+| `POST /payments/electricity` | `{ discoId, meterNumber, meterType, amountKobo, phone?, pin, customerName? }` | `Transaction` |
+| `POST /bills/tv/validate` | `{ providerId, smartCardNumber }` | `CustomerValidationResponse` |
+| `POST /payments/tv` | `{ providerId, smartCardNumber, planId, pin, customerName? }` | `Transaction` |
+| `POST /bills/internet/validate` | `{ providerId, customerId }` | `CustomerValidationResponse` |
+| `POST /payments/internet` | `{ providerId, customerId, planId, pin, customerName? }` | `Transaction` |
+
+Rules:
+
+- `network` values: `MTN`, `AIRTEL`, `GLO`, `9MOBILE`. `meterType`: `PREPAID`, `POSTPAID`.
+- Airtime minimum ₦50. Other bills and electricity minimum ₦100 (`The amount is too
+  small.`). Data, TV and internet use the plan/bundle price from the catalogue, not a
+  client amount.
+- Electricity: meter number 10–13 digits. TV smart card 10–12 digits. Internet customer ID
+  6–20 letters/numbers (stored upper-case). Numbers ending in `0000` are "not found".
+- Customer name in validation and receipts comes from the provider (mock: `<NAME> (TEST)`).
+- Every successful payment debits the Main Wallet, posts balanced ledger entries and adds
+  a `Payment successful` notification with the transaction id.
+- `POST /payments/electricity` returns `details` rows (provider, meter number, meter type,
+  customer). A prepaid token is **not** produced by the mock; when the provider returns a
+  token it will be added to `details` (label `Token`) from the backend only.
+- `GET /billers` is an extra endpoint (not in the original mobile list) so catalogues can
+  come from the backend. The mobile app still has sample constants until switched.
+- Idempotency: optional `Idempotency-Key` header on all payment POSTs.
+
+---
+
+## 6. Campus collections
+
+| Method + path | Request | Response |
+| --- | --- | --- |
+| `GET /collections` | — | `Collection[]` sorted by due date |
+| `GET /collections/:id` | — | `Collection` |
+| `POST /collections/:id/payments` | `{ pin }` | `Transaction` (`type: "collection"`) |
+
+- Five sample collections are seeded in migration `0002`: `col_faculty_dues`,
+  `col_hostel_levy`, `col_sug_dues`, `col_dept_fee`, `col_library_levy`.
+- Status (`paid` / `unpaid`, `paidAt`) is per student. Paying is full amount only.
+- A second payment returns `409 ALREADY_PAID` ("You have already paid this collection.").
+- Unknown id `404 NOT_FOUND`. Wrong PIN `401 INVALID_PIN`. Low balance
+  `422 INSUFFICIENT_FUNDS`.
+- The transaction has `counterpartyName: "University of Lagos"` and `details` rows for
+  collection, category, session and payer. A `Campus dues paid` notification is added.
+- **Open with Theophilus:** who creates collections (school admin), partial payments, fees,
+  school payout and receipts for the school. Admin endpoints do not exist yet.
+
+---
+
+## 7. Profile, settings, notifications and devices
+
+| Method + path | Request | Response |
+| --- | --- | --- |
+| `GET /notifications` | — | `AppNotification[]` newest first |
+| `POST /notifications/:id/read` | — | `204` |
+| `POST /notifications/read-all` | — | `204` |
+| `GET /me/settings` | — | `UserSettings` |
+| `PATCH /me/settings` | partial `UserSettings` (booleans only) | `UserSettings` |
+| `GET /me/devices` | — | `DeviceSession[]` |
+| `DELETE /me/devices/:id` | — | `204` |
+| `POST /me/change-pin` | `{ currentPin, newPin }` | `204` |
+| `POST /me/change-password` | `{ currentPassword, newPassword }` | `204` |
+
+Rules:
+
+- Notifications are created by the backend on money actions and PIN/password changes.
+  `kind` is `transaction`, `security`, `dues` or `system`.
+- Settings defaults: `biometricLogin: true`, `biometricTransfers: true`,
+  `notifyTransactions: true`, `notifyDues: true`, `notifyReminders: false`. Unknown keys
+  are rejected (`422 VALIDATION_ERROR`). `biometricTransfers: false` blocks
+  `authMethod: "biometric_test"` transfers with `403 BIOMETRIC_DISABLED`.
+- Devices are active login sessions. The current device shows as `"This device"` and cannot
+  be removed (`422 CURRENT_DEVICE`). Removing another device revokes its session, so its
+  token stops working immediately. `location` is `"Unknown"` until a geo source is agreed.
+- Change PIN: wrong current PIN `401 INVALID_PIN`; same PIN
+  `422 VALIDATION_ERROR` ("New PIN must be different from the current PIN."). The new PIN
+  is required for money actions immediately.
+- Change password: wrong current password `401 INVALID_PASSWORD`; new password 8+
+  characters and different from the current one. Login uses the new password immediately.
+- Both changes add a `security` notification.
+
+---
+
+## 8. KYC
+
+`POST /kyc/submissions` (auth) — request `{ nin, livenessCheck: true }`, response
+`KycResult = { status: "success" | "pending" | "failed", message, user }`.
+
+- NIN must be 11 digits (`Enter your 11-digit NIN.`). `livenessCheck: false` returns
+  `422 LIVENESS_REQUIRED`.
+- Test rules: NIN starts `0000` → `failed`, tier 0; ends `00` → `pending`, tier 1; other →
+  `success` (verified), tier 2.
+- The NIN is **not stored or logged**. Only the resulting `kycStatus` and `kycTier` are
+  saved on the user and returned in `user`.
+- This is a simulation. The provider, liveness capture and NDPR handling are open with Ayo
+  and Moses.
+
+---
+
+## 9. Not implemented yet (planned)
+
+| Item | Status / owner |
+| --- | --- |
+| Paga Sandbox provider, webhooks, reconciliation, prepaid tokens, real account lookup, virtual accounts / real deposits | Plan in `docs/architecture/paga-sandbox-plan.md` |
+| SMS OTP delivery for production | Provider decision needed |
+| Token refresh, forgot password, forgot PIN | Ayo + Moses |
+| Profile update endpoint (name, phone, email with OTP) | Proposed, not agreed |
+| Push notification token registration and delivery | Provider decision needed |
+| Collections admin (create collections, school payouts, partial payments) | Ayo + Theophilus |
+| Audit log module, admin endpoints | Ayo + Moses |
+| Biller and bank catalogue tables (now seeded or in code) | Later; move when prices must change without a deploy |
+| Real PostgreSQL staging run, load tests, security tests | Before production |
+
+---
+
+## 10. Quick test with curl
 
 ```bash
 curl http://127.0.0.1:4000/health
@@ -245,17 +345,26 @@ curl -X POST http://127.0.0.1:4000/api/v1/auth/register \
   -H 'Content-Type: application/json' \
   -d '{"fullName":"Chinedu Okafor","email":"chinedu.okafor@unilag.edu.ng","phone":"08034518920","password":"Test1234!","transactionPin":"1234"}'
 
-# use the registrationId and testOtp from the response
+# use registrationId and testOtp from the response
 curl -X POST http://127.0.0.1:4000/api/v1/auth/verify-otp \
   -H 'Content-Type: application/json' \
   -d '{"registrationId":"<id>","otp":"<code>"}'
 
-curl http://127.0.0.1:4000/api/v1/auth/me -H 'Authorization: Bearer <accessToken>'
+# use accessToken as TOKEN below
+TOKEN=<accessToken>
+curl http://127.0.0.1:4000/api/v1/wallet -H "Authorization: Bearer $TOKEN"
+curl -X POST http://127.0.0.1:4000/api/v1/wallet/deposits/test \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"amountKobo":500000}'
+curl -X POST http://127.0.0.1:4000/api/v1/wallet/vault-moves \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"amountKobo":100000,"pin":"1234"}'
+curl http://127.0.0.1:4000/api/v1/banks -H "Authorization: Bearer $TOKEN"
 ```
 
 ---
 
-## 5. Contract source of truth
+## 11. Contract source of truth
 
 - Shared types live in `packages/contracts/src/index.ts` (`@campus-wallet/contracts`).
 - The mobile app still keeps its own copy in `apps/mobile/src/types/api.ts`. Moving the

@@ -10,7 +10,7 @@ repository holds the shared code for the mobile app and the backend API.
 - **Team documents:** `docs/`
 
 The current build is a **development build**. No real money moves. Paga is not connected
-yet.
+yet; payments use a mock provider.
 
 ## Repository layout
 
@@ -21,7 +21,7 @@ apps/
 packages/
   contracts/     Shared API request/response types (no secrets)
 database/
-  migrations/    Forward-only SQL migrations
+  migrations/    Forward-only SQL migrations (0001_identity, 0002_finance)
 docs/
   api/           Backend API doc (mobile contract lives in apps/mobile/docs/api)
   architecture/  Backend architecture, database plan, Paga sandbox plan
@@ -55,9 +55,26 @@ npm run api:test               # Vitest + Supertest, PGlite in memory
 npm run api:build
 ```
 
-Implemented so far (Phase 1): health check and auth endpoints — register, resend OTP,
-verify OTP, login, unlock (app lock), logout, `/auth/me`. See
-[`docs/api/backend-api.md`](docs/api/backend-api.md).
+Implemented endpoints (all against the mock payments provider):
+
+- Health: `GET /health`
+- Auth: `POST /auth/register`, `/auth/resend-otp`, `/auth/verify-otp`, `/auth/login`,
+  `/auth/unlock`, `/auth/logout`; `GET /auth/me`
+- Wallet: `GET /wallet`, `GET /transactions`, `GET /transactions/:id`, `GET /banks`,
+  `GET /accounts/resolve`, `POST /transfers`, `POST /wallet/vault-moves`,
+  `POST /wallet/deposits/test` (development only)
+- Offline QR: `POST /qr/vouchers`, `GET /qr/vouchers/:id`,
+  `POST /qr/vouchers/:id/cancel`, `POST /qr/resolve`, `POST /qr/receive`
+- Payments: `POST /payments/airtime`, `/payments/data`, `/payments/electricity`,
+  `/payments/tv`, `/payments/internet`; `POST /bills/*/validate`; `GET /billers`
+- Collections: `GET /collections`, `GET /collections/:id`,
+  `POST /collections/:id/payments`
+- Profile: `GET /notifications`, `POST /notifications/:id/read`,
+  `POST /notifications/read-all`, `GET/PATCH /me/settings`, `GET /me/devices`,
+  `DELETE /me/devices/:id`, `POST /me/change-pin`, `POST /me/change-password`
+- KYC: `POST /kyc/submissions` (simulation)
+
+See [`docs/api/backend-api.md`](docs/api/backend-api.md) for details and test rules.
 
 Read next:
 
@@ -65,8 +82,10 @@ Read next:
 - [`docs/architecture/database-plan.md`](docs/architecture/database-plan.md)
 - [`docs/architecture/paga-sandbox-plan.md`](docs/architecture/paga-sandbox-plan.md)
 
-Wallet, ledger, payments, offline QR and collections are not built yet. They wait for
-Theophilus (wallet/ledger and QR design) and Moses (security) sign-off.
+Not built yet: Paga Sandbox integration (plan only), SMS OTP delivery for production,
+real deposits/virtual accounts, admin tools, push notifications, profile update and token
+refresh. Production config refuses to start until SMS and Paga exist, so mock money cannot
+run in production.
 
 ## Mobile app (frontend lead)
 
@@ -79,9 +98,9 @@ npx expo start                 # press a (Android), i (iOS) or w (web)
 Test credentials (test mode): `chinedu.okafor@unilag.edu.ng` / `Test1234!`, OTP `123456`,
 PIN `1234`.
 
-To use the real API instead of the in-memory mock, copy `apps/mobile/.env.example` to
-`apps/mobile/.env` and set `EXPO_PUBLIC_API_BASE_URL=http://<host>:4000/api/v1` and
-`EXPO_PUBLIC_USE_MOCK_API=false`. Only the auth endpoints exist on the backend so far.
+To use the real API instead of the app's in-memory mock, copy `apps/mobile/.env.example`
+to `apps/mobile/.env` and set `EXPO_PUBLIC_API_BASE_URL=http://<host>:4000/api/v1` and
+`EXPO_PUBLIC_USE_MOCK_API=false`. This has not been run end to end yet.
 
 Mobile docs:
 

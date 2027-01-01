@@ -24,16 +24,14 @@ module's repository file.
 ## 2. Schema conventions
 
 1. Table and column names are `snake_case`. Tables are plural (`users`, `sessions`).
-2. Primary keys are `uuid` with `gen_random_uuid()`.
+2. Primary keys are `uuid` with `gen_random_uuid()` (collection ids are readable text ids).
 3. Times are `timestamptz` in UTC. The API returns ISO 8601 UTC strings.
-4. **Money is integer kobo** (`bigint` or `integer` with a positive CHECK). Never floats,
-   never `numeric` with decimals for wallet amounts.
-5. Enum-like values use `text` plus a CHECK constraint for v1. This keeps migrations
-   simple and easy to review. A type change needs a new migration.
-6. Every table has `created_at timestamptz NOT NULL DEFAULT now()`. Mutable tables add
-   `updated_at`.
-7. Successful financial records are never deleted. Reversals use new compensating rows.
-8. All foreign keys are named with constraints so violations can be handled by name.
+4. **Money is integer kobo** (`bigint` with positive CHECK constraints). Never floats,
+   never `numeric` with decimals.
+5. Enum-like values use `text` plus a CHECK constraint. A change needs a new migration.
+6. Mutable tables have `updated_at`; event tables keep `created_at`.
+7. Successful financial records are never deleted. Reversals use new compensating entries.
+8. Foreign keys and unique constraints are named so violations can be handled by name.
 9. Secrets are never stored in plain text. Passwords, PINs, OTP codes and session tokens
    are stored as hashes.
 
@@ -42,20 +40,18 @@ module's repository file.
 ## 3. Migration approach
 
 - Files live in `/database/migrations` and are named `NNNN_description.sql`
-  (for example `0001_identity.sql`).
+  (`0001_identity.sql`, `0002_finance.sql`).
 - Migrations are **forward-only**. An applied migration must never be edited. The runner
   stores a SHA-256 checksum in `schema_migrations` and refuses to run when an old file
   changed. Fix a mistake with a new migration.
 - The runner is `apps/api/src/db/migrate.ts`. Run it with `npm run api:migrate`.
 - Each migration runs inside one transaction together with its `schema_migrations` insert.
-- The API does **not** migrate itself on startup. Migrations are a deliberate step in
-  deployment: backup → migrate → deploy the new API.
+- The API does **not** migrate itself on startup. Deployment order: backup → migrate →
+  deploy the new API.
 - One reviewed change per migration. A migration and the code that needs it go in the
   same pull request, or the code handles both the old and the new schema.
 - Database changes are reviewed by Theophilus (data model) and Moses (permissions,
   sensitive columns) before merge.
-- **Do not create financial tables without Theophilus's agreed design.** Migration `0001`
-  contains identity tables only.
 
 ### `schema_migrations` table
 
@@ -73,15 +69,17 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 ## 4. Connection and transaction plan
 
 - One shared `pg.Pool` per API process, `max: 10` connections, 5 second connect timeout,
-  30 second idle timeout. Values come from config so staging can be tuned.
+  30 second idle timeout.
 - All queries use parameters (`$1`, `$2`, ...). No input is joined into SQL text.
 - Every money or multi-row state change runs in one transaction through
   `db.transaction(async (tx) => ...)`. If any step fails, everything rolls back.
-- Row locks (`SELECT ... FOR UPDATE`) are used where two requests could change the same
-  row (for example an OTP challenge, a wallet account balance or an idempotency key).
-- Transactions are short. No external provider call (Paga, SMS) inside a database
-  transaction. Pattern: write a `pending` record → commit → call the provider → write the
-  result in a new transaction.
+- Row locks (`SELECT ... FOR UPDATE`) are used for OTP challenges, QR vouchers,
+  collections and session rows where two requests could change the same row. Unique
+  constraints back up the locks (`collection_payments_once`, `idempotency_keys` primary
+  key, `otp_challenges.registration_id` consumed flag).
+- **When Paga is added, no external provider call may sit inside a database transaction.**
+  Pattern: write `pending` record → commit → call provider → write result in a new
+  transaction. The current mock provider is synchronous and runs inside the transaction.
 - In production the connection must use TLS (`sslmode=require` or stricter) and a
   least-privilege database role.
 
@@ -98,97 +96,94 @@ recovery and restore tests are Moses's deliverable before production.
 
 ---
 
-## 5. Implemented schema — migration `0001_identity.sql`
+## 5. Implemented schema
 
-Scope: identity, OTP challenges and login sessions. Owner: Ayo. No financial tables.
+### `0001_identity.sql` — identity, OTP and sessions
 
-### `users`
+- **`users`**: id, full_name, email (lower-case, unique), phone (E.164 `+234...`, unique),
+  password_hash, pin_hash (scrypt strings), account_number (10 digits, unique), university
+  (default `''`), matric_number, kyc_status, kyc_tier, created_at, updated_at.
+  Wallet balances are **not** stored here; balances come from the ledger.
+- **`otp_challenges`**: registration_id, full_name, email, phone, password_hash, pin_hash,
+  otp_hash (HMAC-SHA256), otp_expires_at, attempts, resend_count, consumed_at, created_at.
+- **`sessions`**: id, user_id, token_hash (SHA-256, unique), device_name, platform
+  (`mobile` / `web`), location, expires_at, revoked_at, created_at, last_used_at.
 
-| Column | Type | Notes |
-| --- | --- | --- |
-| `id` | uuid PK | |
-| `full_name` | text | 3–120 characters |
-| `email` | text | lower-case, unique |
-| `phone` | text | E.164 `+234XXXXXXXXXX`, unique, CHECK pattern |
-| `password_hash` | text | scrypt hash string |
-| `pin_hash` | text | scrypt hash string (transaction PIN) |
-| `account_number` | text | 10 digits, unique. Wallet account number shown in the app |
-| `university` | text | default `''` (registration does not collect it yet) |
-| `matric_number` | text, null | for the student profile later |
-| `kyc_status` | text | `unverified` / `pending` / `verified` / `failed` |
-| `kyc_tier` | smallint | 0, 1 or 2 |
-| `created_at`, `updated_at` | timestamptz | |
+### `0002_finance.sql` — ledger, wallet, QR, payments, collections, notifications
 
-Wallet balances are **not** stored here. Once the wallet module exists, balances will come
-from the ledger (Theophilus's design), not from a mutable column on `users`.
-
-### `otp_challenges`
-
-Pending registrations waiting for OTP verification.
-
-| Column | Notes |
+| Table | Purpose |
 | --- | --- |
-| `registration_id` | uuid PK, returned to the app as `registrationId` |
-| `full_name`, `email`, `phone` | proposed account data |
-| `password_hash`, `pin_hash` | already hashed before insert |
-| `otp_hash` | HMAC-SHA256 of the code (never the code itself) |
-| `otp_expires_at` | expiry time |
-| `attempts` | wrong tries so far, max 5 before a new code is needed |
-| `resend_count` | resends so far, max 5 |
-| `consumed_at` | set when the OTP succeeds; consumed rows cannot be reused |
-| `created_at` | for a future cleanup job |
+| `banks` | NIP bank list for `GET /banks` (7 banks seeded) |
+| `collections` | Campus dues and levies (5 samples seeded, ids `col_*`) |
+| `collection_payments` | One payment row per student per collection (unique constraint) |
+| `ledger_accounts` | Chart of accounts. User wallets (`main`, `vault`) + system clearing accounts (`system:deposits`, `system:provider_settlement`, `system:collections`, `system:qr_clearing`) |
+| `ledger_transactions` | One row per user-visible transaction: reference (unique), type, direction, title, status (`pending`/`completed`/`failed`), status_note, amount_kobo, fee_kobo, wallet, counterparty fields, remark, details (jsonb), simulated, created_at, completed_at |
+| `ledger_entries` | Double-entry lines: transaction_id, account_id, direction (`debit`/`credit`), amount_kobo, created_at. The application enforces that debits = credits per transaction on every posting |
+| `idempotency_keys` | PK (user_id, key), request_hash, status_code, response_body (jsonb), created_at |
+| `qr_vouchers` | Sender, code (unique), payload, amount_kobo, note, status (`active`/`scanned`/`expired`/`cancelled`), transaction_id (pending `qr_send`), scanned_by_user_id, scanned_at, created_at, expires_at |
+| `notifications` | user_id, title, body, kind, transaction_id, read, created_at |
+| `user_settings` | One row per user with the five boolean settings |
 
-### `sessions`
+How balances work: user wallet balance = sum(credits) − sum(debits) on that account.
+Pending QR vouchers reserve vault money through a pending `qr_send` transaction, so
+available vault = vault balance − pending `qr_send` amounts. Test deposits debit
+`system:deposits`, payments and completed transfers credit `system:provider_settlement`,
+collections credit `system:collections`, and QR receive moves money through
+`system:qr_clearing` (sender journal + receiver journal, both balanced).
 
-One row per login. Also the base for the device list endpoint later.
+Ledger design questions for Theophilus before Paga goes live:
 
-| Column | Notes |
-| --- | --- |
-| `id` | uuid PK |
-| `user_id` | FK to `users`, cascade delete |
-| `token_hash` | SHA-256 of the bearer token, unique |
-| `device_name`, `platform` (`mobile`/`web`), `location` | device info |
-| `expires_at`, `revoked_at` | lifetime and logout/removal |
-| `created_at`, `last_used_at` | audit fields |
+1. Holds for pending transfers: reserve (hold) or debit only on completion? Current mock
+   does not debit pending transfers.
+2. Transfer and bill fees: fee_kobo exists on transactions but the mock uses 0. Which
+   system account receives fees?
+3. Tier limits and daily limits per KYC tier.
+4. Reversal/refund journals: which accounts and status notes for Paga reversals?
+5. QR clearing model: is the two-journal clearing approach approved, or should pending
+   vouchers sit in a separate hold table?
+6. Whether `ledger_transactions` stays one table for all user-visible transaction types.
 
 ### Retention (open with Moses)
 
 - Expired or consumed `otp_challenges` rows: propose deleting after 24 hours by a
   scheduled job.
 - Expired or revoked `sessions`: propose deleting after 30 days.
+- Idempotency keys: propose keeping 7 days (or the life of the transaction plus a margin).
+- Notifications: retention to be agreed.
 - Audit logs: retention period to be decided before they are added.
-- NIN and KYC data: not stored yet. Needs NDPR review before the KYC module is built.
+- NIN and KYC data: not stored (only kyc_status and kyc_tier on users). Needs NDPR review
+  before real KYC data is stored.
 
 ---
 
-## 6. Planned schema areas (not created yet)
+## 6. Not built yet
 
-These areas come from the handover (section 4). They need Theophilus's financial design
-and Moses's review before any migration is written. **No table below exists yet.**
-
-| Area | Purpose | Lead | Open questions to settle first |
+| Area | Purpose | Lead | Open questions first |
 | --- | --- | --- | --- |
-| `wallet_accounts` | One main wallet and one offline vault per student. Account number, status | Theophilus | Ledger-derived balance or cached balance? Vault is a second account or a sub-account? |
-| `ledger_transactions` | One row per financial event: id, reference (unique), type, status, amount kobo, fee kobo, created_at | Theophilus | What is the transaction reference format? Does a pending transfer hold funds? |
-| `ledger_entries` | Double-entry lines linked to a ledger transaction: account, direction, amount kobo | Theophilus | Chart of accounts: customer funds, provider clearing, fees, reversals |
-| `holds` / reserved funds | Money reserved for pending transfers and QR vouchers | Theophilus | Hold, or debit only on completion? Expiry and release rules |
-| `payment_requests` | Idempotency records for money POST requests (user + key + request hash + response) | Ayo + Theophilus | TTL and conflict behaviour for a reused key with a different body |
-| `provider_transactions` | Paga or biller requests: reference, provider reference, status, raw response (restricted columns) | Ayo | Which provider covers which service |
-| `qr_vouchers` | Offline QR vouchers: code, signed payload, amount, status, expiry, funding account | Theophilus + Moses | Payload format, signing keys, replay protection, sync rules |
-| `merchants` and `collections` | Campus merchants, dues and levies, payment records | Ayo + Theophilus | Who creates collections? Can students pay part? School payout |
-| `notifications`, `user_settings`, `devices`/push tokens | Profile settings and notification delivery | Ayo | Push provider, settings defaults |
-| `audit_logs` | Who did what and when for sensitive actions | Ayo + Moses | Events to log, retention, who can read |
-| `kyc_submissions` | NIN and liveness results (sensitive, encrypted or tokenised) | Ayo + Moses | Provider choice, what may be stored, NDPR rules |
+| `provider_transactions` | Paga or biller requests: reference, provider reference, status, restricted raw response | Ayo | Provider status mapping, webhook storage |
+| `payment_requests` | Covered by `idempotency_keys` for now; may split later | Ayo | TTL and archive policy |
+| `merchants` and collection admin tables | Who creates collections, school accounts and payouts | Ayo + Theophilus | Partial payments, fees, school settlement |
+| `qr_vouchers` offline fields | Signed payload, device binding, sync status when offline protocol agreed | Theophilus + Moses | Protocol format and keys |
+| `push_tokens` / `devices` | Push notification tokens and delivery | Ayo | Push provider |
+| `audit_logs` | Who did what and when for sensitive actions | Ayo + Moses | Events, retention, access |
+| `kyc_submissions` | Real NIN/liveness result storage (encrypted/tokenised) | Ayo + Moses | Provider choice, NDPR rules |
+| `users` profile fields | Profile update (name, phone, email) with OTP re-verification | Ayo | Endpoint design |
+| Biller catalogue tables | Move `GET /billers` data from code to database | Ayo | When prices must change without a deploy |
 
 ---
 
 ## 7. Verification done
 
-- `0001_identity.sql` applied on PGlite through the real migration runner (twice: second
-  run applies nothing and keeps the checksum record).
-- API integration tests run every migration in a fresh in-memory database (26 tests pass).
-- Register → verify OTP → `/auth/me` → login flow run against a running API process with
-  a file-based PGlite database.
+- `0001_identity.sql` and `0002_finance.sql` applied through the real migration runner on
+  PGlite (`npm run api:migrate`); a second run applies nothing and checks the checksums.
+- API integration tests run every migration in a fresh in-memory database (63 tests pass).
+  Each money test group checks double-entry integrity: every completed journal balances
+  and pending/failed journals post no entries.
+- A live flow was run against a running API process with a file-based PGlite database:
+  two users → deposit → vault move → QR create/resolve/receive → transfer (and idempotent
+  repeat) → airtime → collection payment → settings, devices, KYC, notifications. Balances
+  matched the ledger.
 
 Not yet done: a run against a real PostgreSQL server (needs PostgreSQL installed or a
-staging instance), role permissions, backup and restore tests.
+staging instance), role permissions, backup and restore tests, and concurrency tests on
+real PostgreSQL.

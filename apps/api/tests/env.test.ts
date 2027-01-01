@@ -57,15 +57,28 @@ describe('environment config', () => {
     expect(() => parseConfig({ ...BASE, OTP_PEPPER: 'too-short' } as NodeJS.ProcessEnv)).toThrow(/OTP_PEPPER/);
   });
 
+  it('rejects the mock payments provider in production', () => {
+    expect(() =>
+      parseConfig({
+        NODE_ENV: 'production',
+        OTP_CHANNEL: 'sms',
+        OTP_PEPPER: 'a'.repeat(40),
+        DATABASE_URL: 'postgres://user:pass@localhost:5432/db',
+      } as NodeJS.ProcessEnv),
+    ).toThrow(/PAYMENTS_PROVIDER/);
+  });
+
   it('parses a valid production config and turns off test biometrics', () => {
     const config = parseConfig({
       NODE_ENV: 'production',
       OTP_CHANNEL: 'sms',
       OTP_PEPPER: 'a'.repeat(40),
+      PAYMENTS_PROVIDER: 'paga',
       CORS_ORIGINS: 'https://app.example.com, https://admin.example.com',
       DATABASE_URL: 'postgres://user:pass@localhost:5432/db',
     } as NodeJS.ProcessEnv);
     expect(config.otpChannel).toBe('sms');
+    expect(config.paymentsProvider).toBe('paga');
     expect(config.corsOrigins).toEqual(['https://app.example.com', 'https://admin.example.com']);
     expect(config.allowTestBiometric).toBe(false);
   });

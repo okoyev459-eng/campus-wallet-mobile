@@ -23,6 +23,7 @@ const rawSchema = z.object({
   TRUST_PROXY: z.string().default('false'),
   AUTH_RATE_LIMIT_WINDOW_MINUTES: z.coerce.number().int().min(1).max(1440).default(15),
   AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(100000).default(20),
+  PAYMENTS_PROVIDER: z.enum(['mock', 'paga']).default('mock'),
 });
 
 export type LogLevel = z.infer<typeof rawSchema>['LOG_LEVEL'];
@@ -47,6 +48,8 @@ export interface AppConfig {
   trustProxy: boolean | number | string;
   authRateLimitWindowMs: number;
   authRateLimitMax: number;
+  /** `mock` means no real provider is called. `paga` is planned (see docs/architecture/paga-sandbox-plan.md). */
+  paymentsProvider: 'mock' | 'paga';
 }
 
 /** Loads `.env` files for local development. Real environment values win. */
@@ -90,6 +93,9 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     if (raw.CORS_ORIGINS.trim() === '*') {
       throw new Error('Invalid environment configuration: CORS_ORIGINS must list explicit origins in production.');
     }
+    if (raw.PAYMENTS_PROVIDER !== 'paga') {
+      throw new Error('Invalid environment configuration: PAYMENTS_PROVIDER must be "paga" in production.');
+    }
   }
   if (raw.OTP_PEPPER.length > 0 && raw.OTP_PEPPER.length < 32) {
     throw new Error('Invalid environment configuration: OTP_PEPPER must be at least 32 characters.');
@@ -116,6 +122,7 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     trustProxy: parseTrustProxy(raw.TRUST_PROXY),
     authRateLimitWindowMs: raw.AUTH_RATE_LIMIT_WINDOW_MINUTES * 60_000,
     authRateLimitMax: raw.AUTH_RATE_LIMIT_MAX,
+    paymentsProvider: raw.PAYMENTS_PROVIDER,
   };
 }
 

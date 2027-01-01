@@ -3,28 +3,28 @@
 Status: **draft for review** (Theophilus for wallet/financial, Moses for security).
 Owner: Ayo (backend and API developer).
 Last updated: 1 January 2027.
-Scope: Phase 1 foundation. Identity/auth module is implemented. Financial modules wait for
-the agreed wallet and ledger design.
+Scope: all mobile-contract modules are implemented against a **mock payments provider**.
+No real money, no Paga calls and no live customer data are used in this build.
 
 ---
 
 ## 1. What this delivery contains
 
-This is Ayo's first deliverable (handover section 12) plus the Phase 1 auth work.
-
 | Item | Status |
 | --- | --- |
 | Team monorepo folders (`apps/mobile`, `apps/api`, `packages/contracts`, `database/migrations`, `docs/...`) | Done |
-| Shared API contracts package (types only, no secrets) | Done, identity types |
-| Node.js + TypeScript backend foundation (Express 5, strict TypeScript) | Done |
-| REST API architecture and conventions | Done, this document + `docs/api/backend-api.md` |
-| PostgreSQL integration and migration approach | Done, `docs/architecture/database-plan.md` + migration `0001` |
-| Initial API documentation | Done, `docs/api/backend-api.md` |
-| Paga Sandbox integration plan | Done, `docs/architecture/paga-sandbox-plan.md` |
-| Registration, OTP verification, resend OTP, login, unlock, logout, `/auth/me` | Done, tested |
-| Wallet, ledger, transfers, QR, bills, collections, notifications | Not started. Needs team sign-off first |
-
-No real money, no Paga calls and no live customer data are used in this build.
+| Shared API contracts (`@campus-wallet/contracts`), all modules | Done, types only |
+| Node.js + TypeScript backend (Express 5, strict TypeScript, Zod, pino, helmet) | Done |
+| PostgreSQL migrations `0001_identity`, `0002_finance` + forward-only runner | Done |
+| Auth: register, resend OTP, verify OTP, login, unlock (app lock), logout, `/auth/me` | Done, tested |
+| Wallet with double-entry ledger: wallet, transactions, banks, account lookup, transfers, vault moves, test deposits | Done, mock provider, tested |
+| Offline QR vouchers: create, get, cancel, resolve, receive (reserved funds, single use, expiry) | Done, server-side voucher rules, tested |
+| Payments: airtime, data, electricity, TV, internet + customer validation + catalogue endpoint | Done, mock provider, tested |
+| Campus collections: list, get, pay once | Done, seeded collections, tested |
+| Profile: notifications, settings, devices, change PIN, change password | Done, tested |
+| KYC submission (simulation) | Done, tested |
+| Paga Sandbox integration | Plan only (`paga-sandbox-plan.md`) |
+| SMS OTP delivery, real deposits/virtual accounts, admin tools, push notifications, profile update, token refresh | Not started (open items) |
 
 ---
 
@@ -38,9 +38,9 @@ campus-wallet/
   packages/
     contracts/               Agreed API request/response types. No secrets.
   database/
-    migrations/              Forward-only SQL migrations (0001_identity.sql)
+    migrations/              0001_identity.sql, 0002_finance.sql
   docs/
-    api/                     backend-api.md, mobile contract link
+    api/                     backend-api.md
     architecture/            backend-architecture.md, database-plan.md, paga-sandbox-plan.md
     security/                Moses's documents (not yet added)
     financial-design/        Theophilus's documents (not yet added)
@@ -49,149 +49,151 @@ campus-wallet/
   README.md
 ```
 
-The mobile app stays its own npm project inside `apps/mobile` (own `package.json`,
-`node_modules`, Expo config). Only `apps/api` and `packages/contracts` are npm workspaces,
-so backend tooling does not touch the mobile build.
-
-### Branches (handover section 9)
-
-- `main` — stable production-ready code.
-- `develop` — integrated development. Pull requests go here.
-- `feature/mobile`, `feature/wallet`, `feature/security`, `feature/backend` — task branches.
-
-`feature/backend` holds this work.
+Branches: `main` (stable), `develop` (integration, pull requests go here),
+`feature/mobile`, `feature/wallet`, `feature/security`, `feature/backend`.
 
 ---
 
-## 3. Backend modules
+## 3. Backend modules (`apps/api/src/modules`)
 
-The handover asks for one modular backend, not many microservices. Each module has its own
-folder under `apps/api/src/modules/<module>/`.
-
-| # | Module | Status | Owner |
-| --- | --- | --- | --- |
-| 1 | Authentication | **Implemented (Phase 1)** | Ayo, reviewed by Moses |
-| 2 | Student accounts | Partial: user row, account number, KYC status fields. KYC submission endpoint is open (provider decision) | Ayo |
-| 3 | Wallet and ledger | Not started. Waits for Theophilus | Theophilus + Ayo |
-| 4 | Transactions | Not started. Waits for Theophilus | Theophilus + Ayo |
-| 5 | Transfers and payments | Not started | Ayo |
-| 6 | Paga integration | Plan only (see `paga-sandbox-plan.md`) | Ayo |
-| 7 | Airtime and data | Not started | Ayo |
-| 8 | Bill payments | Not started | Ayo |
-| 9 | Offline QR payments | Not started. Waits for protocol design | Theophilus + Moses |
-| 10 | Campus collections | Not started | Ayo |
-| 11 | Notifications | Not started (sessions table has device fields ready) | Ayo |
-| 12 | Audit and admin operations | Not started | Ayo + Moses |
-
----
-
-## 4. API folder structure (`apps/api`)
-
-```
-apps/api/
-  src/
-    app.ts                 Builds the Express app (middleware, routes, error handler)
-    server.ts              Loads config, connects DB, starts HTTP server, graceful shutdown
-    config/env.ts          Zod-validated environment configuration
-    db/
-      db.ts                Database interface + pg driver (PostgreSQL) + PGlite driver (local/tests)
-      migrate.ts           Forward-only migration runner
-    middlewares/
-      authenticate.ts      Bearer token check against the sessions table
-      validate.ts          Zod body validation, agreed error shape
-      errorHandler.ts      404 and central error handler
-      rateLimit.ts         Auth rate limiter
-    modules/
-      auth/
-        auth.routes.ts       Routes only (thin)
-        auth.schemas.ts      Request validation
-        auth.service.ts      Business rules
-        auth.repository.ts   SQL only
-        otp.ts               OTP delivery boundary (test channel only for now)
-    types/express.d.ts     Adds req.auth type
-    utils/                 crypto (scrypt, HMAC, tokens), phone, errors
-  tests/                   Vitest + Supertest tests (PGlite in memory)
-```
+| Module | Folder | Status |
+| --- | --- | --- |
+| Authentication | `auth/` | Done |
+| KYC | `kyc/` | Done (simulation) |
+| Ledger core | `ledger/` | Done (accounts, balances, balanced postings, idempotency, transactions) |
+| Wallet and transfers | `wallet/` | Done (mock provider) |
+| Offline QR vouchers | `qr/` | Done (server-side voucher rules; offline protocol still open with Theophilus + Moses) |
+| Payments and bills | `payments/` | Done (mock provider, static catalogues) |
+| Campus collections | `collections/` | Done (seeded; admin creation open) |
+| Profile, settings, notifications, devices | `profile/` | Done |
+| Paga integration | — | Plan only |
+| Audit and admin | — | Not started |
 
 ### Layer rules
 
-1. **Routes** only validate the request, call one service method and send the response.
-2. **Services** own business rules (balance rules later, PIN checks, OTP rules). They call
-   repositories through a `Db` or transaction handle.
-3. **Repositories** own SQL. Parameterised queries only. No string concatenation with input.
-4. **No ledger or balance writes outside the wallet module** once it exists. Other modules
-   call the wallet service inside the same database transaction.
-5. The frontend never calculates money results and never changes balances. The API returns
-   the record from the database.
+1. **Routes** validate the request, call one service method and send the response.
+2. **Services** own business rules. They call the ledger and repositories through a `Db`
+   or transaction handle.
+3. **Repositories** own SQL. Parameterised queries only.
+4. **Ledger** is the only place that writes ledger accounts, transactions and entries.
+   Money modules post balanced journals through `ledger.ts`.
+5. The frontend never calculates balances or declares a payment successful.
 
 ### Request lifecycle
 
 `helmet` → CORS → request id + structured log (secrets redacted) → JSON body limit 100 KB →
-rate limit on `/api/v1/auth` → route validation (Zod) → authenticate (protected routes) →
-service → PostgreSQL transaction where money or state changes → response.
+auth rate limit → Zod validation → authenticate → service → PostgreSQL transaction →
+response.
 
-Every error returns the agreed shape:
+Every error returns `{ message, code, details? }`. Validation errors add
+`details.errors`. Unknown errors are logged and return `500 INTERNAL_ERROR`.
 
-```json
-{ "message": "Incorrect PIN. Try again.", "code": "INVALID_PIN" }
-```
+---
 
-Validation errors add `details.errors` (`[{ field, message }]`). Unknown errors are logged
-on the server and return `500 INTERNAL_ERROR` with no internal detail.
+## 4. Money and ledger rules implemented
+
+- Amounts are integer kobo (`bigint` in SQL, safe integer in TypeScript). Never floats.
+- **Double-entry ledger**: `ledger_accounts`, `ledger_entries` (debit/credit) and
+  `ledger_transactions` (one row per user-visible transaction). Every completed journal
+  balances (debits = credits); `postEntries` rejects an unbalanced journal and tests check
+  the whole ledger after each flow.
+- Balance = credits − debits on the user's account. User wallets: `main` and `vault`.
+- System clearing accounts: `system:deposits`, `system:provider_settlement`,
+  `system:collections`, `system:qr_clearing`.
+- The API is the only authority for balances and statuses. The phone reloads `/wallet`
+  and `/transactions` after every action.
+- Successful records are never deleted. Pending or failed records stay in history with no
+  ledger entries. Reversal/refund flows use compensating entries when Paga is added.
+- Every transaction has a unique reference `CW-YYYYMMDD-XXXXXX`.
+- Money `POST` requests accept an `Idempotency-Key` header. `POST /transfers` also accepts
+  `idempotencyKey` in the body (mobile v1) and requires one. The same key with the same
+  request returns the original response and moves no money again; the same key with
+  different details returns `409 IDEMPOTENCY_CONFLICT`.
+- A button press never counts as success. The stored status decides what the app shows.
+
+### Module rules
+
+| Action | Effect | Ledger entries |
+| --- | --- | --- |
+| Test deposit (`POST /wallet/deposits/test`, non-production only) | Main Wallet +amount | debit `system:deposits`, credit user main |
+| Vault move (Main → Vault only) | Main −amount, Vault +amount | debit user main, credit user vault |
+| Transfer completed | Main −amount | debit user main, credit `system:provider_settlement` |
+| Transfer pending / failed (test remark `[pending]` / `[failed]`, mock only) | No balance change | none |
+| Airtime, data, electricity, TV, internet | Main −amount | debit user main, credit `system:provider_settlement` |
+| Collection payment | Main −amount, collection paid once | debit user main, credit `system:collections` |
+| QR create | Vault balance unchanged; amount **reserved** by a pending `qr_send` transaction | none yet |
+| QR receive | Sender Vault −amount, receiver Vault +amount, voucher marked `scanned` | sender journal: debit sender vault, credit `system:qr_clearing`; receiver journal: debit clearing, credit receiver vault |
+| QR cancel / expiry | Reservation released; pending `qr_send` becomes `failed` | none |
+
+Vault rule from the product brief: QR money received always enters the Offline Vault.
+Main → Vault is the only way to add to the vault. There is no Vault → Main endpoint.
+
+`pending` transfers do **not** hold funds yet (same as the mobile mock). When Paga is
+connected, a provider call must not sit inside a database transaction: write pending →
+commit → call provider → write result. The current mock provider is synchronous and runs
+inside the transaction. **Theophilus to confirm hold rules for real pending transfers.**
+
+QR note: the server issues a test payload `campuswallet://test-qr/<code>?amount=<kobo>`.
+The offline cryptographic protocol (signing, device binding, offline verification, replay
+protection, sync) is **not designed yet**. The server-side rules (reserved funds, single
+use, expiry, ownership check, clearing account) are in place. Needs Theophilus + Moses
+sign-off before any offline real-money use.
 
 ---
 
 ## 5. Decisions made in this delivery
 
-These answer some **OPEN** items from the mobile contract.
-
 | Topic | Decision | Notes |
 | --- | --- | --- |
-| Idempotency key | `Idempotency-Key` request header is the standard for all money `POST` requests. `POST /transfers` also accepts body `idempotencyKey` for mobile v1 | Backend keeps a per-user idempotency record and returns the first result for a repeated key. Implementation comes with the wallet module |
-| `testOtp` | Returned only when `OTP_CHANNEL=test` and `NODE_ENV` is not `production`. Production refuses to start with `OTP_CHANNEL=test` | Production must use SMS |
-| OTP delivery in production | `OTP_CHANNEL=sms` is **not implemented yet**. The server refuses to start with it until an SMS provider is chosen | Needs team decision (Termii, Africa's Talking, Paga, etc.) |
-| OTP rules | 6-digit code, 10 minute expiry, 5 wrong tries per code, 5 resends per registration. A resend issues a new code and resets the attempts | Code stored as HMAC-SHA256 with `OTP_PEPPER` |
-| OTP expiry error | `410 OTP_EXPIRED` ("The code has expired. Request a new code.") and the app can resend | Added to error codes |
-| Password and PIN storage | scrypt hash with random salt for each. PIN never stored or checked on the phone | Parameters: N=16384, r=8, p=1. Moses to review |
-| Session | Random 256-bit token in `Authorization: Bearer <token>`. Only SHA-256 hash stored in `sessions`. Default lifetime 24 hours | No refresh token endpoint yet (OPEN with Moses). Expired or revoked → `401 UNAUTHENTICATED` |
-| Logout | Revokes the current session row | Device removal later does the same |
-| App lock biometrics | `biometric_test` works only outside production. Production returns `403 BIOMETRIC_DISABLED` | Real device-key assertion is Moses's design |
-| Phone format | Stored as E.164 `+234XXXXXXXXXX`. Login accepts `0803...`, `+234803...`, `234803...` | Matches mobile validation |
-| Email format | Trimmed and stored lower-case | |
-| Registration user defaults | New user starts `kycStatus: "unverified"`, `kycTier: 0`. `university` is `""` because registration does not collect it | Profile/faculty data needs an agreed endpoint |
-| Rate limits | Auth routes: 20 requests per 15 minutes per IP (configurable) | In-memory store. A shared store is needed for more than one API instance (Moses review) |
-| `GET /banks`, biller catalogues | Planned. To be added with the wallet and payments modules | Catalogues must come from the backend, not the app |
+| Payments provider | `PAYMENTS_PROVIDER=mock` (dev/test) or `paga` (production only) | Paga is not implemented yet. Production config requires `paga`, and startup refuses until the provider exists. No mock money in production |
+| `simulated` flag | On while the provider is mock | Mobile shows TEST MODE labels |
+| Test rules | Same as the mobile mock: transfer remark `[pending]`/`[failed]`; NIN starting `0000` fails, ending `00` pending; meters/smart cards/customer IDs ending `0000` fail; account `058:0123456789` resolves to Amina Bello; KYC and test deposits | Mock provider only; tags ignored with a real provider |
+| Minimum amounts | ₦100 for transfers, vault moves, QR, deposits and most bills; ₦50 for airtime | Same messages as the app |
+| Banks | `GET /banks` from the `banks` table (7 NIP banks seeded) | Account lookup uses the test directory until Paga |
+| Biller catalogues | `GET /billers` returns networks, bundles, discos, TV and internet plans from code | Move to database tables when prices must change without a deploy |
+| Collections | 5 sample collections seeded in migration `0002`; one payment per student per collection (unique constraint) | Admin creation, partial payment, fees and school payout are open with Theophilus |
+| Notifications | Created by the server on money actions, PIN/password changes | Push delivery (Expo push or other) is not built |
+| Devices | Login sessions (`sessions` table). Current device cannot be removed; removing another device revokes its session and token | Location is empty/Unknown until a geo source is agreed |
+| KYC | Simulation only. Test rules decide success/pending/failed. The NIN is **never stored or logged** | Real provider, liveness capture and NDPR review open with Moses |
+| OTP | `test` channel only in development; production requires `sms`, which is not implemented yet (server refuses to start) | SMS provider decision needed |
+| Idempotency | `Idempotency-Key` header for all money POSTs; body `idempotencyKey` still required for `/transfers` (mobile v1) | Stored per user as request hash + response |
+| Session | 24h bearer token, hash stored; no refresh endpoint yet | Open with Moses |
+| Rate limits | Auth routes only (20 per 15 min per IP default) | In-memory; shared store needed for more than one API instance |
 
 ---
 
 ## 6. Security controls (for Moses's review)
 
-Implemented now:
+Implemented:
 
-- Passwords and transaction PINs hashed with scrypt + random salt. OTP hashed with HMAC and
-  a server-side pepper. Session tokens stored as hashes only.
-- No secrets in responses. No secret keys in the mobile app.
-- Zod validation on every body. Unknown fields are dropped.
-- Parameterised SQL everywhere.
-- `helmet` security headers. CORS off by default; explicit allow list via `CORS_ORIGINS`.
-- Request logs redact `Authorization`, cookies, passwords, PINs and OTPs.
-- Auth rate limiting. OTP attempt limit and resend limit.
-- Login uses one message for a wrong password and an unknown account, and runs the same
-  hash work, so responses do not show which emails exist.
-- Verification row is locked (`FOR UPDATE`) inside a transaction, so two verifies with the
-  same OTP cannot both create a user.
-- Production config validation: no test OTP channel, no wildcard CORS, pepper required.
+- scrypt hashes for passwords and PINs; HMAC-SHA256 with `OTP_PEPPER` for OTP codes;
+  SHA-256 hash for session tokens. No plain-text secrets stored.
+- No secrets in responses or in the mobile app.
+- Zod validation on every body/query. Unknown fields are dropped.
+- Parameterised SQL everywhere. Transactions with row locks (`FOR UPDATE`) for OTP
+  challenges, QR vouchers and collections. Unique constraints stop double payment and
+  duplicate OTP use. Balanced-journal check in the ledger helper.
+- Per-user authorisation on every resource (wallet, transactions, vouchers, notifications,
+  devices, collections status). Cross-student access returns 404/validation errors.
+- `helmet`, CORS off by default (allow list via `CORS_ORIGINS`), request logs redact
+  `Authorization`, cookies, passwords, PINs, OTP and NIN.
+- Rate limiting and OTP attempt/resend limits.
+- Login uses one message for wrong password and unknown account and does the same hash
+  work.
+- Production config checks: no test OTP channel, no mock payments provider, no wildcard
+  CORS, long `OTP_PEPPER`.
 
-Open (needs Moses):
+Open with Moses:
 
-1. Account lockout after repeated wrong PIN or password attempts (per account, not only per IP).
-2. Refresh token or sliding session expiry, and session limits per user.
-3. Shared rate-limit store (Redis or equivalent) when there is more than one API instance.
-4. Real biometric assertion design for app lock and money confirmation.
-5. KYC provider, NIN handling, NDPR data-retention rules for `otp_challenges` and sessions.
-6. HTTPS/TLS termination, secret manager choice, database roles and backups.
-7. Vulnerability test plan for Phase 6.
-8. Production SMS provider and OTP message content.
+1. Per-account lockout for wrong PIN/password (currently per-IP rate limit only).
+2. Shared rate-limit store (Redis or equivalent) for multiple instances.
+3. Refresh tokens / session rotation; session cleanup jobs; OTP challenge retention.
+4. Real biometric assertion design (currently a labelled `biometric_test` simulation).
+5. KYC provider, NIN handling and NDPR retention rules.
+6. HTTPS termination, secret manager, least-privilege database roles, backups and restore
+   tests.
+7. Offline QR protocol sign-off (with Theophilus).
+8. Payload size limits per route and audit log module.
 
 ---
 
@@ -209,7 +211,8 @@ at startup; the server does not start with bad config.
 | `OTP_TTL_MINUTES` | `10` | OTP lifetime |
 | `OTP_PEPPER` | dev value | HMAC pepper for OTP codes. Required in production (32+ characters) |
 | `SESSION_TTL_HOURS` | `24` | Login session lifetime |
-| `CORS_ORIGINS` | empty | Comma-separated browser origins. Empty blocks browser cross-origin calls |
+| `CORS_ORIGINS` | empty | Comma-separated browser origins |
+| `PAYMENTS_PROVIDER` | `mock` | `mock` (dev/test) or `paga` (production only; not implemented yet) |
 | `LOG_LEVEL` | `info` | pino log level |
 | `TRUST_PROXY` | `false` | Set only behind a trusted reverse proxy |
 | `AUTH_RATE_LIMIT_WINDOW_MINUTES` / `AUTH_RATE_LIMIT_MAX` | `15` / `20` | Auth rate limit |
@@ -224,56 +227,55 @@ at startup; the server does not start with bad config.
 # from the repo root
 npm install
 cp .env.example .env
-npm run api:migrate      # creates the tables in database/migrations
-npm run api:dev          # starts the API on http://127.0.0.1:4000
+npm run api:migrate      # applies 0001_identity and 0002_finance
+npm run api:dev          # http://127.0.0.1:4000
 curl http://127.0.0.1:4000/health
 ```
 
-- `DATABASE_URL=pglite://memory` needs no PostgreSQL install. Data is lost on restart.
-- `DATABASE_URL=pglite://./.data/dev` keeps local data in a folder (gitignored).
-- Real PostgreSQL: install PostgreSQL (or Docker) and use
-  `DATABASE_URL=postgres://campus_wallet:password@localhost:5432/campus_wallet`.
-  Staging and production must use real PostgreSQL.
+PGlite quick start has no PostgreSQL install and loses data on restart
+(`pglite://memory`) or keeps it in an ignored folder (`pglite://./.data/dev`). Staging and
+production must use real PostgreSQL (`postgres://...`).
 
 Checks:
 
 ```bash
 npm run api:typecheck    # tsc --noEmit (strict)
-npm run api:test         # 26 tests, Vitest + Supertest, PGlite in memory
+npm run api:test         # 63 tests, Vitest + Supertest, PGlite in memory
 npm run api:build        # compiles to apps/api/dist
 ```
 
-### What the tests cover
+### Test coverage
 
-- Health check and database connectivity.
-- Environment validation (production rules, pepper length, CORS).
-- Register validation messages, duplicate email/phone, hashed storage.
-- OTP verify: success, wrong code, reuse, unknown/malformed id, lock after 5 wrong tries,
-  resend, expiry.
-- Login by email and phone formats, same error for wrong password and unknown account.
-- `/auth/me`, logout revocation, hashed session tokens, unlock with PIN, biometric test
-  rules.
-- 404 shape, invalid JSON, rate limiting.
+- Env validation, health check.
+- Auth: register, OTP verify/lock/expiry/resend, login, me, logout, unlock, rate limit.
+- Wallet: zero start, test deposits, transactions list/get, isolation between students.
+- Banks list and account resolution.
+- Vault moves, transfers (completed/pending/failed), idempotency (repeat and conflict).
+- QR create/reserve, resolve, receive, reuse block, cancel, expiry, wrong PIN.
+- Airtime, data, electricity, TV, internet, validations, low balance.
+- Collections list/get/pay once/block second payment.
+- Notifications read/read-all, settings patch, biometric switch, devices removal,
+  change PIN/password, KYC.
+- Ledger balance check (`assertLedgerBalanced`) in every money test group.
 
 ### Not tested yet
 
-- Real PostgreSQL server (tests use PGlite; SQL also runs on PostgreSQL but a staging run
-  is still needed).
-- SMS OTP delivery (not implemented).
-- Wallet and money flows (not implemented).
+- Real PostgreSQL server (tests use PGlite; a staging run is still needed).
+- SMS OTP delivery and Paga sandbox (not implemented).
 - Load, concurrency beyond the OTP lock test, and security penetration tests.
+- Mobile app against this API (`EXPO_PUBLIC_USE_MOCK_API=false`). Expected to work from
+  the contract, but no end-to-end run was done.
 
 ---
 
 ## 9. Next steps
 
-1. **Review this delivery with the team.** Theophilus: data model and money rules. Moses:
-   auth, hashing, rate limits, logging.
-2. **Agree the schema for wallet/ledger** (Theophilus leads). Then add migration `0002`
-   and the wallet module with the double-entry ledger and idempotency.
-3. **Agree the SMS provider** so `OTP_CHANNEL=sms` can be implemented for production.
-4. **Decide Paga onboarding items** (`paga-sandbox-plan.md`) and get sandbox credentials.
-5. Build modules in this order: wallet + ledger → transfers + banks list → Paga client +
-   airtime/data → bills → collections → offline QR (after protocol design) → notifications.
-6. Add `GET /banks`, `GET /billers/...`, KYC submission, device list, settings, push token
-   registration and token refresh after review.
+1. **Review this delivery with the team.** Theophilus: ledger, holds, fees, limits,
+   collections and QR design. Moses: auth, hashing, rate limits, logging, KYC storage.
+2. **Paga Sandbox** per `paga-sandbox-plan.md`: provider boundary, status mapping,
+   webhooks, reconciliation, prepaid tokens, virtual accounts.
+3. **SMS provider** so `OTP_CHANNEL=sms` works for production.
+4. **Production hardening:** shared rate-limit store, account lockout, refresh tokens,
+   audit log, admin tools to create collections and manage providers.
+5. Optional next features: profile update endpoint, forgot password/PIN, push token
+   registration, biller catalogue tables, move catalogues out of code.
