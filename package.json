@@ -1,74 +1,19 @@
 {
-  "name": "campus-wallet-mobile",
-  "version": "1.0.0",
-  "main": "expo-router/entry",
-  "dependencies": {
-    "@expo-google-fonts/hanken-grotesk": "^0.4.3",
-    "@expo-google-fonts/manrope": "^0.4.3",
-    "@expo/ui": "~58.2.0",
-    "@expo/vector-icons": "^15.0.2",
-    "expo": "~58.1.4",
-    "expo-camera": "~58.0.15",
-    "expo-clipboard": "~58.0.4",
-    "expo-constants": "~58.0.16",
-    "expo-device": "~58.0.5",
-    "expo-font": "~58.0.12",
-    "expo-glass-effect": "~58.0.6",
-    "expo-image": "~58.0.19",
-    "expo-linear-gradient": "~58.0.4",
-    "expo-linking": "~58.0.17",
-    "expo-router": "~58.1.1",
-    "expo-secure-store": "~58.0.4",
-    "expo-splash-screen": "~58.0.15",
-    "expo-status-bar": "~58.0.6",
-    "expo-symbols": "~58.0.5",
-    "expo-system-ui": "~58.0.7",
-    "expo-web-browser": "~58.1.0",
-    "react": "19.3.0",
-    "react-dom": "19.3.0",
-    "react-native": "0.88.2",
-    "react-native-gesture-handler": "~3.3.0",
-    "react-native-qrcode-svg": "^6.3.59",
-    "react-native-reanimated": "4.7.1",
-    "react-native-safe-area-context": "~5.11.1",
-    "react-native-screens": "~4.31.0",
-    "react-native-svg": "15.16.0",
-    "react-native-web": "~0.21.4",
-    "react-native-worklets": "0.13.3"
-  },
-  "devDependencies": {
-    "@testing-library/react-native": "^14.1.1",
-    "@types/jest": "^30.0.0",
-    "@types/react": "~19.3.0",
-    "eslint": "^9.39.5",
-    "eslint-config-expo": "^58.0.4",
-    "jest": "^30.5.2",
-    "jest-expo": "^58.0.17",
-    "typescript": "~6.0.3"
-  },
+  "name": "campus-wallet",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Campus Wallet monorepo: mobile app, backend API and shared API contracts",
+  "workspaces": [
+    "apps/api",
+    "packages/contracts"
+  ],
   "scripts": {
-    "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
-    "web": "expo start --web",
-    "lint": "expo lint",
-    "typecheck": "tsc --noEmit",
-    "test": "jest",
-    "test:watch": "jest --watch"
-  },
-  "jest": {
-    "preset": "jest-expo",
-    "setupFilesAfterEnv": [
-      "<rootDir>/jest.setup.js"
-    ],
-    "moduleNameMapper": {
-      "^@/(.*)$": "<rootDir>/src/$1"
-    },
-    "testPathIgnorePatterns": [
-      "/node_modules/",
-      "/dist/",
-      "/.expo/"
-    ]
-  },
-  "private": true
+    "contracts:build": "npm run build -w @campus-wallet/contracts",
+    "api:dev": "npm run dev -w @campus-wallet/api",
+    "api:build": "npm run build -w @campus-wallet/api",
+    "api:start": "npm run start -w @campus-wallet/api",
+    "api:migrate": "npm run migrate -w @campus-wallet/api",
+    "api:test": "npm run test -w @campus-wallet/api",
+    "api:typecheck": "npm run typecheck -w @campus-wallet/api"
+  }
 }
